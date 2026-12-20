@@ -21,13 +21,18 @@ jobs:
       - name: Build and run SDK-free core unit tests
         shell: pwsh
         run: |
-          cmake -B build-tests -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
+          $ErrorActionPreference = "Stop"
+          cmake -B build-tests -A x64 -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-tests --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build-tests -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Download and extract foobar2000 SDK
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $sdkUrl = "${{ github.event.inputs.sdk_url }}"
           if (-not $sdkUrl) {
             $page = Invoke-WebRequest -Uri "https://www.foobar2000.org/SDK" -UseBasicParsing
@@ -47,7 +52,6 @@ jobs:
           Invoke-WebRequest -Uri $sdkUrl -OutFile $archive
           New-Item -ItemType Directory -Path fb2k_sdk -Force | Out-Null
           7z x $archive -ofb2k_sdk -y | Out-Null
-          # Handle single top-level directory inside archive if present
           $hdr = Get-ChildItem -Path fb2k_sdk -Recurse -Filter "foobar2000.h" | Select-Object -First 1
           if (-not $hdr) { throw "foobar2000.h not found after extracting SDK" }
           $sdkRoot = Split-Path (Split-Path (Split-Path $hdr.FullName -Parent) -Parent) -Parent
@@ -60,6 +64,7 @@ jobs:
       - name: Build foobar2000 SDK libraries (x64 & Win32)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $sdk = $env:FB2K_SDK_DIR
           $projects = @(
             "$sdk\pfc\pfc.vcxproj",
@@ -78,11 +83,16 @@ jobs:
       - name: Build foo_discord_cover_rpc (x64 & Win32)
         shell: pwsh
         run: |
-          cmake -B build-x64 -G "Visual Studio 17 2022" -A x64 -DFB2K_SDK_DIR="$env:FB2K_SDK_DIR" -DBUILD_TESTING=OFF
+          $ErrorActionPreference = "Stop"
+          cmake -B build-x64 -A x64 -DFB2K_SDK_DIR="$env:FB2K_SDK_DIR" -DBUILD_TESTING=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-x64 --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          cmake -B build-x86 -G "Visual Studio 17 2022" -A Win32 -DFB2K_SDK_DIR="$env:FB2K_SDK_DIR" -DBUILD_TESTING=OFF
+          cmake -B build-x86 -A Win32 -DFB2K_SDK_DIR="$env:FB2K_SDK_DIR" -DBUILD_TESTING=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-x86 --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package .fb2k-component
         shell: pwsh
