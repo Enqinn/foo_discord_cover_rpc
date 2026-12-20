@@ -13,8 +13,9 @@ namespace fdrpc {
 enum class UploadHost {
     Litterbox,  // Temporary host (litterbox.catbox.moe), auto-expires
     Catbox,     // Permanent host (catbox.moe)
-    Tmpfiles,   // Temporary host (tmpfiles.org), ~1h
-    Uguu,       // Temporary host (uguu.se), ~3h
+    Uguu,       // Temporary host (uguu.se), ~3h direct image URL
+    Imgbb,      // Image CDN (i.ibb.co via api.imgbb.com, requires free API key)
+    Tmpfiles,   // Last-resort temporary host (tmpfiles.org)
 };
 
 struct CoverResolverConfig {
@@ -23,6 +24,7 @@ struct CoverResolverConfig {
     UploadHost upload_host = UploadHost::Litterbox;
     // Litterbox retention: "1h", "12h", "24h", "72h"
     std::string litterbox_time = "24h";
+    std::string imgbb_api_key;
     std::string fallback_image = "foobar2000";
     size_t max_upload_bytes = 20 * 1024 * 1024;  // 20 MB safety cap
     std::function<void(const std::string&)> logger;

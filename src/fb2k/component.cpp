@@ -25,11 +25,10 @@
 
 DECLARE_COMPONENT_VERSION(
     "Discord Cover RPC",
-    "1.1.0",
+    "1.1.1",
     "Displays foobar2000 now-playing metadata and album covers in Discord Rich Presence.\n"
-    "Hybrid cover pipeline: uploads embedded/local cover art (Litterbox -> tmpfiles.org -> "
-    "uguu.se -> Catbox automatic fallback) with iTunes & MusicBrainz Cover Art Archive fallback "
-    "and persistent caching.\n"
+    "Hybrid cover pipeline: uploads embedded/local cover art (Litterbox -> uguu.se -> "
+    "Catbox / ImgBB) with iTunes & MusicBrainz Cover Art Archive fallback and persistent caching.\n"
     "Configure under Preferences -> Advanced -> Tools -> Discord Cover RPC.");
 
 VALIDATE_COMPONENT_FILENAME("foo_discord_cover_rpc.dll");
@@ -62,6 +61,8 @@ static const GUID guid_cfg_large_text_fmt = {
     0x9c6d8a41, 0x5e2b, 0x4e91, {0x9a, 0x1f, 0x30, 0xb7, 0xc4, 0xe1, 0x20, 0x0b}};
 static const GUID guid_cfg_fallback_image = {
     0x9c6d8a41, 0x5e2b, 0x4e91, {0x9a, 0x1f, 0x30, 0xb7, 0xc4, 0xe1, 0x20, 0x0c}};
+static const GUID guid_cfg_imgbb_key = {
+    0x9c6d8a41, 0x5e2b, 0x4e91, {0x9a, 0x1f, 0x30, 0xb7, 0xc4, 0xe1, 0x20, 0x0d}};
 
 static advconfig_branch_factory g_branch_rpc("Discord Cover RPC", guid_branch_rpc,
                                              advconfig_branch::guid_branch_tools, 0.0);
@@ -74,11 +75,13 @@ static advconfig_checkbox_factory cfg_prefer_local("Upload embedded/local album 
                                                    guid_cfg_prefer_local, guid_branch_rpc, 3.0,
                                                    true);
 static advconfig_string_factory cfg_upload_host(
-    "Primary upload host (litterbox, tmpfiles, uguu, catbox)", guid_cfg_upload_host,
-    guid_branch_rpc, 4.0, "litterbox");
+    "Primary upload host (uguu, litterbox, catbox, imgbb, tmpfiles)", guid_cfg_upload_host,
+    guid_branch_rpc, 4.0, "uguu");
 static advconfig_string_factory cfg_litterbox_time("Litterbox retention (1h, 12h, 24h, 72h)",
                                                    guid_cfg_litterbox_time, guid_branch_rpc, 5.0,
                                                    "24h");
+static advconfig_string_factory cfg_imgbb_key("ImgBB API Key (optional, from api.imgbb.com)",
+                                              guid_cfg_imgbb_key, guid_branch_rpc, 5.5, "");
 static advconfig_checkbox_factory cfg_online_fallback(
     "Online cover fallback (iTunes / MusicBrainz)", guid_cfg_online_fallback, guid_branch_rpc, 6.0,
     true);
@@ -279,12 +282,15 @@ RuntimeSettings read_settings() {
         s.cover_cfg.upload_host = fdrpc::UploadHost::Catbox;
     } else if (host == "tmpfiles") {
         s.cover_cfg.upload_host = fdrpc::UploadHost::Tmpfiles;
-    } else if (host == "uguu") {
-        s.cover_cfg.upload_host = fdrpc::UploadHost::Uguu;
-    } else {
+    } else if (host == "imgbb") {
+        s.cover_cfg.upload_host = fdrpc::UploadHost::Imgbb;
+    } else if (host == "litterbox") {
         s.cover_cfg.upload_host = fdrpc::UploadHost::Litterbox;
+    } else {
+        s.cover_cfg.upload_host = fdrpc::UploadHost::Uguu;
     }
 
+    s.cover_cfg.imgbb_api_key = get_adv_string(cfg_imgbb_key);
     s.cover_cfg.litterbox_time = fdrpc::normalize_key(get_adv_string(cfg_litterbox_time));
     s.cover_cfg.fallback_image = get_adv_string(cfg_fallback_image);
     s.cover_cfg.logger = [](const std::string& msg) { log_console(msg); };

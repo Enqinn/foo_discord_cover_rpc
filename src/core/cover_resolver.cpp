@@ -150,6 +150,34 @@ CoverResolver::UploadOutcome CoverResolver::upload_to_host(UploadHost host,
         return outcome;
     }
 
+    if (host == UploadHost::Imgbb) {
+        if (config.imgbb_api_key.empty()) {
+            return outcome;
+        }
+        endpoint = "https://api.imgbb.com/1/upload?expiration=86400&key=" +
+                   url_encode(config.imgbb_api_key);
+        form.add_file("image", filename, fmt.mime_type, bytes.data(), bytes.size());
+
+        const HttpResponse resp =
+            http_.post(endpoint, form.content_type_header(), form.finalize(), headers, 15000);
+        if (resp.ok()) {
+            // ImgBB returns direct image URL in data.url (e.g. https://i.ibb.co/.../cover.jpg)
+            auto direct_url = json_extract_string(resp.body, "display_url");
+            if (!direct_url.has_value()) {
+                direct_url = json_extract_string(resp.body, "url");
+            }
+            if (direct_url.has_value() && is_valid_https_url(*direct_url)) {
+                outcome.url = std::move(*direct_url);
+                outcome.source_tag = "upload_imgbb";
+                outcome.ttl_seconds = 23LL * 3600;
+                return outcome;
+            }
+        }
+        log_msg(config, "ImgBB upload failed (HTTP " + std::to_string(resp.status_code) +
+                            (resp.error.empty() ? "" : ", " + resp.error) + ")");
+        return outcome;
+    }
+
     if (host == UploadHost::Uguu) {
         endpoint = "https://uguu.se/upload";
         form.add_file("files[]", filename, fmt.mime_type, bytes.data(), bytes.size());
@@ -180,10 +208,18 @@ CoverResolver::UploadOutcome CoverResolver::upload_local_cover_with_fallback(
     }
 
     // Build ordered fallback chain starting with the user's preferred host.
+    // Prefer Discord-proxy-friendly direct image hosts before tmpfiles.org.
     std::vector<UploadHost> chain;
-    chain.push_back(config.upload_host);
+    if (!config.imgbb_api_key.empty() && config.upload_host == UploadHost::Imgbb) {
+        chain.push_back(UploadHost::Imgbb);
+    } else {
+        chain.push_back(config.upload_host);
+        if (!config.imgbb_api_key.empty()) {
+            chain.push_back(UploadHost::Imgbb);
+        }
+    }
     for (UploadHost candidate :
-         {UploadHost::Litterbox, UploadHost::Tmpfiles, UploadHost::Uguu, UploadHost::Catbox}) {
+         {UploadHost::Litterbox, UploadHost::Uguu, UploadHost::Catbox, UploadHost::Tmpfiles}) {
         bool exists = false;
         for (UploadHost h : chain) {
             if (h == candidate) {
@@ -281,8 +317,17 @@ CoverResolutionResult CoverResolver::resolve(const TrackCoverInput& input,
                                              const CoverResolverConfig& config, int64_t now_unix) {
     // 1. Hybrid Step 1: Local/embedded album art from foobar2000 (with multi-host upload fallback).
     if (config.prefer_local_upload && !input.embedded_cover.empty()) {
+        std::string host_prefix = "litterbox:";
+        switch (config.upload_host) {
+            case UploadHost::Catbox: host_prefix = "catbox:"; break;
+            case UploadHost::Uguu: host_prefix = "uguu:"; break;
+            case UploadHost::Imgbb: host_prefix = "imgbb:"; break;
+            case UploadHost::Tmpfiles: host_prefix = "tmpfiles:"; break;
+            case UploadHost::Litterbox:
+            default: host_prefix = "litterbox:"; break;
+        }
         const std::string hash_key =
-            "img:" + fnv1a_hex(input.embedded_cover.data(), input.embedded_cover.size());
+            "img:" + host_prefix + fnv1a_hex(input.embedded_cover.data(), input.embedded_cover.size());
 
         if (auto cached = cache_.get(hash_key, now_unix); cached.has_value() && !cached->empty()) {
             return {*cached, "cache_local"};
