@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <winhttp.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -147,17 +148,33 @@ HttpResponse WinHttpClient::send_request(const wchar_t* method, const std::strin
                                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
-    const void* payload_ptr = (body && !body->empty()) ? body->data() : WINHTTP_NO_REQUEST_DATA;
     const DWORD payload_len = (body && !body->empty()) ? static_cast<DWORD>(body->size()) : 0;
 
     if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            const_cast<void*>(payload_ptr), payload_len, payload_len, 0)) {
-        result.error = "WinHttpSendRequest failed";
+                            WINHTTP_NO_REQUEST_DATA, 0, payload_len, 0)) {
+        result.error = "WinHttpSendRequest failed (err=" + std::to_string(GetLastError()) + ")";
         return result;
     }
 
+    if (payload_len > 0) {
+        size_t offset = 0;
+        constexpr size_t kChunkSize = 65536;
+        while (offset < body->size()) {
+            const DWORD to_write =
+                static_cast<DWORD>((std::min)(kChunkSize, body->size() - offset));
+            DWORD written = 0;
+            if (!WinHttpWriteData(request.get(), body->data() + offset, to_write, &written)) {
+                result.error =
+                    "WinHttpWriteData failed (err=" + std::to_string(GetLastError()) + ")";
+                return result;
+            }
+            offset += written;
+        }
+    }
+
     if (!WinHttpReceiveResponse(request.get(), nullptr)) {
-        result.error = "WinHttpReceiveResponse failed";
+        result.error =
+            "WinHttpReceiveResponse failed (err=" + std::to_string(GetLastError()) + ")";
         return result;
     }
 

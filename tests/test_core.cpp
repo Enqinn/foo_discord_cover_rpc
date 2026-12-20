@@ -247,6 +247,53 @@ void test_hybrid_resolver_itunes_and_musicbrainz_fallback() {
     }
 }
 
+void test_multi_host_upload_fallback() {
+    EXPECT_EQ(fdrpc::CoverResolver::to_tmpfiles_direct_url("http://tmpfiles.org/12345/cover.jpg"),
+              "https://tmpfiles.org/dl/12345/cover.jpg");
+
+    // Litterbox fails -> falls back to tmpfiles.org automatically.
+    {
+        MockHttpClient http;
+        http.post_responses["https://litterbox.catbox.moe/"] = {0, "", "", "connection reset"};
+        http.post_responses["https://tmpfiles.org/"] = {
+            200, R"({"status":"success","data":{"url":"https://tmpfiles.org/98765/cover.jpg"}})",
+            "", ""};
+
+        fdrpc::CoverCache cache;
+        fdrpc::CoverResolver resolver(http, cache);
+        fdrpc::CoverResolverConfig cfg;
+
+        fdrpc::TrackCoverInput track;
+        track.artist = "Local Artist";
+        track.album = "Unreleased Tape";
+        track.embedded_cover = {0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0x03, 0x04};
+
+        auto res = resolver.resolve(track, cfg, 40000);
+        EXPECT_EQ(res.source, "upload_tmpfiles");
+        EXPECT_EQ(res.image_url_or_key, "https://tmpfiles.org/dl/98765/cover.jpg");
+    }
+
+    // Litterbox & tmpfiles fail -> falls back to uguu.se automatically.
+    {
+        MockHttpClient http;
+        http.post_responses["https://litterbox.catbox.moe/"] = {503, "", "", "blocked"};
+        http.post_responses["https://tmpfiles.org/"] = {502, "", "", "bad gateway"};
+        http.post_responses["https://uguu.se/"] = {
+            200, R"({"success":true,"files":[{"url":"https://h.uguu.se/abcd1234.png"}]})", "", ""};
+
+        fdrpc::CoverCache cache;
+        fdrpc::CoverResolver resolver(http, cache);
+        fdrpc::CoverResolverConfig cfg;
+
+        fdrpc::TrackCoverInput track;
+        track.embedded_cover = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+
+        auto res = resolver.resolve(track, cfg, 50000);
+        EXPECT_EQ(res.source, "upload_uguu");
+        EXPECT_EQ(res.image_url_or_key, "https://h.uguu.se/abcd1234.png");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -256,6 +303,7 @@ int main() {
     test_cover_cache_persistence();
     test_hybrid_resolver_local_first_and_cache();
     test_hybrid_resolver_itunes_and_musicbrainz_fallback();
+    test_multi_host_upload_fallback();
 
     if (g_failures == 0) {
         std::cout << "All core unit tests passed!\n";

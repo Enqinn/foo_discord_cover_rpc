@@ -4,6 +4,7 @@
 #include "core/http_client.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,8 @@ namespace fdrpc {
 enum class UploadHost {
     Litterbox,  // Temporary host (litterbox.catbox.moe), auto-expires
     Catbox,     // Permanent host (catbox.moe)
+    Tmpfiles,   // Temporary host (tmpfiles.org), ~1h
+    Uguu,       // Temporary host (uguu.se), ~3h
 };
 
 struct CoverResolverConfig {
@@ -22,6 +25,7 @@ struct CoverResolverConfig {
     std::string litterbox_time = "24h";
     std::string fallback_image = "foobar2000";
     size_t max_upload_bytes = 20 * 1024 * 1024;  // 20 MB safety cap
+    std::function<void(const std::string&)> logger;
 };
 
 struct TrackCoverInput {
@@ -34,7 +38,8 @@ struct TrackCoverInput {
 struct CoverResolutionResult {
     std::string image_url_or_key;
     std::string source;  // "cache_local", "upload_litterbox", "upload_catbox",
-                         // "cache_online", "itunes", "musicbrainz", "fallback"
+                         // "upload_tmpfiles", "upload_uguu", "cache_online",
+                         // "itunes", "musicbrainz", "fallback"
 };
 
 class CoverResolver {
@@ -47,19 +52,30 @@ public:
     // Helper exposed for testing: converts iTunes 100x100bb artwork URL to 600x600bb.
     static std::string upgrade_itunes_artwork_url(const std::string& url);
 
+    // Helper exposed for testing: converts tmpfiles.org page URL to direct /dl/ URL.
+    static std::string to_tmpfiles_direct_url(const std::string& url);
+
     // Helper exposed for testing: returns TTL in seconds for Litterbox retention string.
     static int64_t litterbox_ttl_seconds(const std::string& time_str);
 
 private:
-    std::string upload_local_cover(const std::vector<uint8_t>& bytes,
-                                   const CoverResolverConfig& config,
-                                   std::string& out_source_tag);
+    struct UploadOutcome {
+        std::string url;
+        std::string source_tag;
+        int64_t ttl_seconds = 0;
+    };
+
+    UploadOutcome upload_local_cover_with_fallback(const std::vector<uint8_t>& bytes,
+                                                   const CoverResolverConfig& config);
+    UploadOutcome upload_to_host(UploadHost host, const std::vector<uint8_t>& bytes,
+                                 const CoverResolverConfig& config);
 
     std::string lookup_itunes(const std::string& artist, const std::string& album,
                               const std::string& title);
 
     std::string lookup_musicbrainz(const std::string& artist, const std::string& album);
 
+    static void log_msg(const CoverResolverConfig& config, const std::string& msg);
     static std::string trim_whitespace(std::string_view sv);
     static bool is_valid_https_url(std::string_view url);
 

@@ -9,11 +9,14 @@
 #include "win/discord_ipc_win.h"
 #include "win/win_http_client.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -22,10 +25,11 @@
 
 DECLARE_COMPONENT_VERSION(
     "Discord Cover RPC",
-    "1.0.0",
+    "1.1.0",
     "Displays foobar2000 now-playing metadata and album covers in Discord Rich Presence.\n"
-    "Hybrid cover pipeline: uploads embedded/local cover art (Litterbox/Catbox) with "
-    "iTunes & MusicBrainz Cover Art Archive fallback and persistent caching.\n"
+    "Hybrid cover pipeline: uploads embedded/local cover art (Litterbox -> tmpfiles.org -> "
+    "uguu.se -> Catbox automatic fallback) with iTunes & MusicBrainz Cover Art Archive fallback "
+    "and persistent caching.\n"
     "Configure under Preferences -> Advanced -> Tools -> Discord Cover RPC.");
 
 VALIDATE_COMPONENT_FILENAME("foo_discord_cover_rpc.dll");
@@ -69,9 +73,9 @@ static advconfig_string_factory cfg_app_id("Discord Application ID", guid_cfg_ap
 static advconfig_checkbox_factory cfg_prefer_local("Upload embedded/local album cover first",
                                                    guid_cfg_prefer_local, guid_branch_rpc, 3.0,
                                                    true);
-static advconfig_string_factory cfg_upload_host("Cover upload host (litterbox or catbox)",
-                                                guid_cfg_upload_host, guid_branch_rpc, 4.0,
-                                                "litterbox");
+static advconfig_string_factory cfg_upload_host(
+    "Primary upload host (litterbox, tmpfiles, uguu, catbox)", guid_cfg_upload_host,
+    guid_branch_rpc, 4.0, "litterbox");
 static advconfig_string_factory cfg_litterbox_time("Litterbox retention (1h, 12h, 24h, 72h)",
                                                    guid_cfg_litterbox_time, guid_branch_rpc, 5.0,
                                                    "24h");
@@ -90,6 +94,11 @@ static advconfig_string_factory cfg_large_text_fmt("Large image tooltip format (
 static advconfig_string_factory cfg_fallback_image("Fallback image URL or Discord asset key",
                                                    guid_cfg_fallback_image, guid_branch_rpc, 11.0,
                                                    "foobar2000");
+
+void log_console(const std::string& msg) {
+    const std::string line = "[Discord Cover RPC] " + msg;
+    console::print(line.c_str());
+}
 
 std::string get_adv_string(advconfig_string_factory& cfg) {
     pfc::string8 val;
@@ -112,27 +121,109 @@ std::string format_track_pattern(metadb_handle_ptr track, const std::string& pat
     return std::string(out.c_str(), out.get_length());
 }
 
-std::vector<uint8_t> extract_front_cover_bytes(metadb_handle_ptr track) {
-    if (!track.is_valid()) return {};
-    try {
-        auto mgr = album_art_manager_v2::get();
-        if (!mgr.is_valid()) return {};
+std::vector<uint8_t> read_local_file_bytes(const std::filesystem::path& file_path,
+                                           size_t max_bytes = 20 * 1024 * 1024) {
+    std::error_code ec;
+    const auto fsize = std::filesystem::file_size(file_path, ec);
+    if (ec || fsize == 0 || fsize > max_bytes) return {};
 
-        pfc::list_single_ref_t<metadb_handle_ptr> handles(track);
-        pfc::list_single_ref_t<GUID> ids(album_art_ids::cover_front);
-        auto extractor = mgr->open(handles, ids, fb2k::noAbort);
-        if (!extractor.is_valid()) return {};
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in.is_open()) return {};
+    std::vector<uint8_t> buf(static_cast<size_t>(fsize));
+    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    if (!in) return {};
+    return buf;
+}
 
-        album_art_data_ptr art = extractor->query(album_art_ids::cover_front, fb2k::noAbort);
-        if (!art.is_valid() || art->get_size() == 0) return {};
-
-        const auto* ptr = static_cast<const uint8_t*>(art->get_ptr());
-        return std::vector<uint8_t>(ptr, ptr + art->get_size());
-    } catch (const exception_album_art_not_found&) {
-        return {};
-    } catch (...) {
+std::vector<uint8_t> find_folder_cover_bytes(const char* track_path_utf8) {
+    if (track_path_utf8 == nullptr) return {};
+    std::string path_str(track_path_utf8);
+    constexpr const char* kFilePrefix = "file://";
+    if (path_str.rfind(kFilePrefix, 0) != 0) {
         return {};
     }
+    path_str.erase(0, 7);
+
+    std::error_code ec;
+    const pfc::stringcvt::string_wide_from_utf8 wide_track(path_str.c_str());
+    const std::filesystem::path track_fs(wide_track.get_ptr());
+    const std::filesystem::path dir = track_fs.parent_path();
+    if (dir.empty() || !std::filesystem::exists(dir, ec)) return {};
+
+    // First check standard cover filenames in priority order.
+    static constexpr const char* kPreferredNames[] = {
+        "cover.jpg",  "cover.jpeg",  "cover.png",  "cover.webp",
+        "folder.jpg", "folder.jpeg", "folder.png", "folder.webp",
+        "front.jpg",  "front.jpeg",  "front.png",  "album.jpg",
+        "album.png",  "art.jpg",     "art.png",
+    };
+
+    for (const char* name : kPreferredNames) {
+        const auto candidate = dir / name;
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            auto bytes = read_local_file_bytes(candidate);
+            if (!bytes.empty()) return bytes;
+        }
+    }
+
+    // Fallback: pick the first image file in the album folder.
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec || !entry.is_regular_file(ec)) continue;
+        std::string ext = fdrpc::normalize_key(entry.path().extension().string());
+        if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp") {
+            auto bytes = read_local_file_bytes(entry.path());
+            if (!bytes.empty()) return bytes;
+        }
+    }
+    return {};
+}
+
+// Must be called on foobar2000's main thread so album_art_manager_v2::open works reliably across
+// all decoders and foobar2000 v2 builds.
+std::vector<uint8_t> extract_local_cover_bytes_main_thread(metadb_handle_ptr track) {
+    if (!track.is_valid()) return {};
+
+    try {
+        auto mgr = album_art_manager_v2::get();
+        if (mgr.is_valid()) {
+            const GUID art_types[] = {
+                album_art_ids::cover_front,
+                album_art_ids::disc,
+                album_art_ids::cover_back,
+                album_art_ids::artist,
+            };
+
+            pfc::list_single_ref_t<metadb_handle_ptr> handles(track);
+            pfc::list_t<GUID> ids;
+            for (const GUID& id : art_types) {
+                ids.add_item(id);
+            }
+
+            auto extractor = mgr->open(handles, ids, fb2k::noAbort);
+            if (extractor.is_valid()) {
+                for (const GUID& id : art_types) {
+                    try {
+                        album_art_data_ptr art = extractor->query(id, fb2k::noAbort);
+                        if (art.is_valid() && art->get_size() > 0) {
+                            const auto* ptr = static_cast<const uint8_t*>(art->get_ptr());
+                            return std::vector<uint8_t>(ptr, ptr + art->get_size());
+                        }
+                    } catch (const exception_album_art_not_found&) {
+                        continue;
+                    }
+                }
+            }
+        }
+    } catch (const exception_album_art_not_found&) {
+        // Fall through to direct folder scan.
+    } catch (const std::exception& e) {
+        log_console(std::string("album_art_manager_v2 error: ") + e.what());
+    } catch (...) {
+        log_console("album_art_manager_v2 unknown error");
+    }
+
+    // Direct folder fallback (e.g. cover.jpg / folder.jpg / *.png alongside the track).
+    return find_folder_cover_bytes(track->get_path());
 }
 
 std::string get_cache_file_path() {
@@ -155,13 +246,14 @@ struct PlaybackSnapshot {
     bool playing = false;
     bool paused = false;
     std::string track_key;
-    metadb_handle_ptr track;
     std::string details;
     std::string state;
     std::string large_text;
     std::string artist;
     std::string album;
     std::string title;
+    std::vector<uint8_t> local_cover_bytes;
+    bool has_cover_attempt = false;
     double elapsed_sec = 0.0;
     double duration_sec = 0.0;
     int64_t captured_at_unix = 0;
@@ -183,10 +275,19 @@ RuntimeSettings read_settings() {
     s.cover_cfg.enable_online_fallback = cfg_online_fallback.get();
 
     const std::string host = fdrpc::normalize_key(get_adv_string(cfg_upload_host));
-    s.cover_cfg.upload_host =
-        (host == "catbox") ? fdrpc::UploadHost::Catbox : fdrpc::UploadHost::Litterbox;
+    if (host == "catbox") {
+        s.cover_cfg.upload_host = fdrpc::UploadHost::Catbox;
+    } else if (host == "tmpfiles") {
+        s.cover_cfg.upload_host = fdrpc::UploadHost::Tmpfiles;
+    } else if (host == "uguu") {
+        s.cover_cfg.upload_host = fdrpc::UploadHost::Uguu;
+    } else {
+        s.cover_cfg.upload_host = fdrpc::UploadHost::Litterbox;
+    }
+
     s.cover_cfg.litterbox_time = fdrpc::normalize_key(get_adv_string(cfg_litterbox_time));
     s.cover_cfg.fallback_image = get_adv_string(cfg_fallback_image);
+    s.cover_cfg.logger = [](const std::string& msg) { log_console(msg); };
     return s;
 }
 
@@ -251,7 +352,6 @@ private:
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 if (!has_update_) {
-                    // Wake periodically while playing if Discord wasn't running yet.
                     if (active_snapshot.has_value() && active_snapshot->playing &&
                         !ipc.is_connected()) {
                         cv_.wait_for(lock, std::chrono::seconds(10),
@@ -280,9 +380,9 @@ private:
             const RuntimeSettings settings = read_settings();
             if (!settings.enabled || settings.app_id.empty()) {
                 if (settings.enabled && settings.app_id.empty() && !logged_missing_app_id) {
-                    console::print(
-                        "[Discord Cover RPC] Discord Application ID is not set. "
-                        "Open Preferences -> Advanced -> Tools -> Discord Cover RPC to set it.");
+                    log_console(
+                        "Discord Application ID is not set. Open Preferences -> Advanced -> "
+                        "Tools -> Discord Cover RPC to set it.");
                     logged_missing_app_id = true;
                 }
                 if (ipc.is_connected()) {
@@ -308,27 +408,25 @@ private:
                 cover_input.artist = active_snapshot->artist;
                 cover_input.album = active_snapshot->album;
                 cover_input.title = active_snapshot->title;
-                if (settings.cover_cfg.prefer_local_upload && active_snapshot->track.is_valid()) {
-                    cover_input.embedded_cover = extract_front_cover_bytes(active_snapshot->track);
-                }
+                cover_input.embedded_cover = std::move(active_snapshot->local_cover_bytes);
 
-                // Release metadb_handle_ptr promptly before network I/O.
-                active_snapshot->track.release();
+                log_console("Resolving cover for '" + cover_input.artist + " - " +
+                            cover_input.album + "' (local cover bytes: " +
+                            std::to_string(cover_input.embedded_cover.size()) + ")");
 
                 const auto res = resolver.resolve(cover_input, settings.cover_cfg, unix_now());
                 cover_image = res.image_url_or_key;
                 last_resolved_track_key = active_snapshot->track_key;
                 last_resolved_cover = cover_image;
 
-                // If a newer track arrived while we were uploading/fetching, skip stale update.
+                log_console("Resolved cover [" + res.source + "]: " + cover_image);
+
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     if (has_update_ || !running_) {
                         continue;
                     }
                 }
-            } else {
-                active_snapshot->track.release();
             }
 
             if (!ipc.connect(settings.app_id)) {
@@ -378,12 +476,11 @@ private:
 
 RpcWorker g_worker;
 
-PlaybackSnapshot build_snapshot_from_track(metadb_handle_ptr track, bool paused,
-                                           double elapsed_sec) {
+PlaybackSnapshot build_snapshot_from_track(metadb_handle_ptr track, bool paused, double elapsed_sec,
+                                           bool extract_cover) {
     PlaybackSnapshot snap;
     snap.playing = track.is_valid();
     snap.paused = paused;
-    snap.track = track;
     snap.captured_at_unix = unix_now();
     snap.elapsed_sec = elapsed_sec;
 
@@ -400,6 +497,11 @@ PlaybackSnapshot build_snapshot_from_track(metadb_handle_ptr track, bool paused,
     snap.details = format_track_pattern(track, get_adv_string(cfg_details_fmt));
     snap.state = format_track_pattern(track, get_adv_string(cfg_state_fmt));
     snap.large_text = format_track_pattern(track, get_adv_string(cfg_large_text_fmt));
+
+    if (extract_cover && cfg_prefer_local.get()) {
+        snap.has_cover_attempt = true;
+        snap.local_cover_bytes = extract_local_cover_bytes_main_thread(track);
+    }
     return snap;
 }
 
@@ -424,7 +526,7 @@ public:
         auto pc = playback_control::get();
         const bool paused = pc.is_valid() ? pc->is_paused() : false;
         const double elapsed = pc.is_valid() ? pc->playback_get_position() : 0.0;
-        g_worker.submit(build_snapshot_from_track(p_track, paused, elapsed));
+        g_worker.submit(build_snapshot_from_track(p_track, paused, elapsed, true));
     }
 
     void on_playback_stop(play_control::t_stop_reason) override { g_worker.clear(); }
@@ -434,7 +536,7 @@ public:
         if (!pc.is_valid()) return;
         metadb_handle_ptr track;
         if (pc->get_now_playing(track)) {
-            g_worker.submit(build_snapshot_from_track(track, pc->is_paused(), p_time));
+            g_worker.submit(build_snapshot_from_track(track, pc->is_paused(), p_time, false));
         }
     }
 
@@ -444,7 +546,7 @@ public:
         metadb_handle_ptr track;
         if (pc->get_now_playing(track)) {
             g_worker.submit(
-                build_snapshot_from_track(track, p_state, pc->playback_get_position()));
+                build_snapshot_from_track(track, p_state, pc->playback_get_position(), false));
         }
     }
 
@@ -457,7 +559,7 @@ public:
         metadb_handle_ptr track;
         if (pc->get_now_playing(track)) {
             g_worker.submit(
-                build_snapshot_from_track(track, pc->is_paused(), pc->playback_get_position()));
+                build_snapshot_from_track(track, pc->is_paused(), pc->playback_get_position(), true));
         }
     }
 
