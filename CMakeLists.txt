@@ -9,8 +9,8 @@ option(BUILD_TESTING "Build SDK-free core unit tests" ON)
 set(FB2K_SDK_DIR "" CACHE PATH "Path to extracted foobar2000 SDK directory (Windows only)")
 
 if(MSVC)
-    # Match foobar2000 SDK static CRT (/MT for Release, /MTd for Debug)
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    # Match foobar2000 v2 SDK dynamic CRT (/MD for Release, /MDd for Debug)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 endif()
 
 # ---------------------------------------------------------------------------
