@@ -1,0 +1,99 @@
+name: Build foobar2000 Component
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sdk_url:
+        description: "Optional custom foobar2000 SDK .7z/.zip URL (leave empty to auto-detect latest from foobar2000.org/SDK)"
+        required: false
+        default: ""
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and run SDK-free core unit tests
+        shell: pwsh
+        run: |
+          cmake -B build-tests -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
+          cmake --build build-tests --config Release
+          ctest --test-dir build-tests -C Release --output-on-failure
+
+      - name: Download and extract foobar2000 SDK
+        shell: pwsh
+        run: |
+          $sdkUrl = "${{ github.event.inputs.sdk_url }}"
+          if (-not $sdkUrl) {
+            $page = Invoke-WebRequest -Uri "https://www.foobar2000.org/SDK" -UseBasicParsing
+            $match = [regex]::Match($page.Content, 'href="([^"]*SDK-[^"]*\.(?:7z|zip))"')
+            if (-not $match.Success) {
+              throw "Could not auto-detect SDK download link from https://www.foobar2000.org/SDK"
+            }
+            $href = $match.Groups[1].Value
+            if ($href.StartsWith("http")) {
+              $sdkUrl = $href
+            } else {
+              $sdkUrl = "https://www.foobar2000.org/" + $href.TrimStart("/")
+            }
+          }
+          Write-Host "Downloading SDK from: $sdkUrl"
+          $archive = Join-Path $PWD "fb2k_sdk.7z"
+          Invoke-WebRequest -Uri $sdkUrl -OutFile $archive
+          New-Item -ItemType Directory -Path fb2k_sdk -Force | Out-Null
+          7z x $archive -ofb2k_sdk -y | Out-Null
+          # Handle single top-level directory inside archive if present
+          $hdr = Get-ChildItem -Path fb2k_sdk -Recurse -Filter "foobar2000.h" | Select-Object -First 1
+          if (-not $hdr) { throw "foobar2000.h not found after extracting SDK" }
+          $sdkRoot = Split-Path (Split-Path (Split-Path $hdr.FullName -Parent) -Parent) -Parent
+          Write-Host "Detected SDK root: $sdkRoot"
+          "FB2K_SDK_DIR=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build foobar2000 SDK libraries (x64 & Win32)
+        shell: pwsh
+        run: |
+          $sdk = $env:FB2K_SDK_DIR
+          $projects = @(
+            "$sdk\pfc\pfc.vcxproj",
+            "$sdk\foobar2000\SDK\foobar2000_SDK.vcxproj",
+            "$sdk\foobar2000\foobar2000_component_client\foobar2000_component_client.vcxproj"
+          )
+          foreach ($platform in @("x64", "Win32")) {
+            $outDir = "$sdk\build\$platform\Release\"
+            foreach ($proj in $projects) {
+              Write-Host "Building $proj ($platform)..."
+              msbuild $proj /p:Configuration=Release /p:Platform=$platform /p:OutDir=$outDir /m /nologo /v:minimal
+              if ($LASTEXITCODE -ne 0) { throw "Failed to build $proj ($platform)" }
+            }
+          }
+
+      - name: Build foo_discord_cover_rpc (x64 & Win32)
+        shell: pwsh
+        run: |
+          cmake -B build-x64 -G "Visual Studio 17 2022" -A x64 -DFB2K_SDK_DIR="$env:FB2K_SDK_DIR" -DBUILD_TESTING=OFF
+          cmake --build build-x64 --config Release
+
+          cmake -B build-x86 -G "Visual Studio 17 2022" -A Win32 -DFB2K_SDK_DIR="$env:FB2K_SDK_DIR" -DBUILD_TESTING=OFF
+          cmake --build build-x86 --config Release
+
+      - name: Package .fb2k-component
+        shell: pwsh
+        run: |
+          .\scripts\package_component.ps1 `
+            -X64Dll "build-x64\Release\foo_discord_cover_rpc.dll" `
+            -X86Dll "build-x86\Release\foo_discord_cover_rpc.dll" `
+            -OutputFile "foo_discord_cover_rpc.fb2k-component"
+
+      - name: Upload .fb2k-component artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: foo_discord_cover_rpc
+          path: foo_discord_cover_rpc.fb2k-component

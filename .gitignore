@@ -1,0 +1,8 @@
+build/
+build-*/
+fb2k_sdk/
+fb2k_sdk.7z
+*.fb2k-component
+*.user
+.vs/
+out/
